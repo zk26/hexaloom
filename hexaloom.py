@@ -222,7 +222,7 @@ class Layout:
         self.RING, self.NSYM = VERSIONS[ver]
         R = self.RING
         # 边长取偶：保证 CX/CY 为整数，定位标模板匹配不会出现半像素错位
-        self.CANVAS = (int(round(SIZE * SQ3 * 2 * R + 214)) // 2) * 2   # v0 = 880
+        self.CANVAS = (int(round(SIZE * SQ3 * 2 * R + 214)) // 2) * 2   # v0 = 878
         self.CX = self.CY = self.CANVAS // 2
 
         self.CELLS = [(q, r) for r in range(-R, R + 1)
@@ -441,46 +441,272 @@ def anchor_template():
     cv2.fillPoly(t, [outer], 0)
     cv2.fillPoly(t, [inner], 255)
     shapes = 255 - t                          # 反相域：深色=255
-    msk = cv2.dilate(shapes, np.ones((5, 5), np.uint8), iterations=1)
+    # 膨胀 1px 只容抗锯齿相位差；再宽会把邻格格线圈进掩模，
+    # 真锚点比模板多出 ~8% 墨迹，密集数据场的假峰反而得分更高
+    msk = cv2.dilate(shapes, np.ones((3, 3), np.uint8), iterations=1)
     return shapes, msk, s
 
 
-def find_anchors(inv):
+def _tpl_scaled(scale):
+    """模板按尺度缩放 + 模糊（多尺度定位），
+返回 (tpl, msk, 半宽, 能量) —— 能量 = Σ(模糊模板²·掩模)，
+用于把 SSD 归一化成跨尺度可比的相对误差。"""
+    key = round(float(scale), 4)
+    hit = _TPL_MEM.get(key)
+    if hit is not None:
+        return hit
     tpl, msk, s = anchor_template()
-    res = cv2.matchTemplate(inv, tpl, cv2.TM_SQDIFF, mask=msk)
-    w = res.copy()
+    if abs(key - 1.0) < 1e-9:
+        tb = cv2.GaussianBlur(tpl, (3, 3), 0)
+    else:
+        w = max(12, int(round(tpl.shape[1] * key)))
+        tpl2 = cv2.resize(tpl, (w, w), interpolation=cv2.INTER_AREA)
+        msk = cv2.resize(msk, (w, w), interpolation=cv2.INTER_NEAREST)
+        tpl, s = tpl2, w // 2
+        tb = cv2.GaussianBlur(tpl, (3, 3), 0)
+    energy = float((tb.astype(np.float32) ** 2 * (msk > 0)).sum())
+    out = (tb, msk, s, max(energy, 1e-6))
+    _TPL_MEM[key] = out
+    return out
+
+
+_TPL_MEM = {}
+
+# 模板尺度池：覆盖缩略图 / 大版本缩小图 / 拍照放大
+TPL_SCALES = (0.12, 0.17, 0.23, 0.31, 0.42, 0.55, 0.72, 0.95, 1.25, 1.65, 2.15)
+SEARCH_MAX = 1600        # 定位阶段输入图最长边上限，超出先降采样再把坐标放大回去
+PEAKS_PER_SCALE = 10
+_REFINE_COARSE = ((0, 0), (2, 0), (-2, 0), (0, 2), (0, -2),
+                  (2, 2), (2, -2), (-2, 2), (-2, -2))
+_REFINE_FINE = ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1),
+                (1, 1), (1, -1), (-1, 1), (-1, -1))
+
+
+def _ncc_pack(scale):
+    """按尺度缓存 NCC 匹配所需的掩模与中心化模板向量"""
+    key = round(float(scale), 3)
+    hit = _NCC_MEM.get(key)
+    if hit is not None:
+        return hit
+    tb, msk, _s, _e = _tpl_scaled(key)
+    m = msk > 0
+    T = tb[m].astype(np.float32)
+    T = T - T.mean()
+    out = (m, T, float((T * T).sum()), int(m.sum()))
+    _NCC_MEM[key] = out
+    return out
+
+
+_NCC_MEM = {}
+
+
+def _ncc_at(src, scale, cx, cy):
+    """模板中心放到 (cx, cy) 的掩模 NCC 显著性（Fisher z 加权，越大越像），
+    无效返回 None。小模板 NCC 天然虚高，乘 √(n−3) 后跨尺度才公平。"""
+    m, T, tnorm, n = _ncc_pack(scale)
+    hh, ww = m.shape
+    x0, y0 = int(round(cx)) - ww // 2, int(round(cy)) - hh // 2
+    x1, y1 = x0 + ww, y0 + hh
+    if x0 < 0 or y0 < 0 or x1 > src.shape[1] or y1 > src.shape[0]:
+        return None
+    if n < 8:
+        return None
+    P = src[y0:y1, x0:x1][m].astype(np.float32)
+    P = P - P.mean()
+    d = float(np.sqrt((P * P).sum() * tnorm))
+    if d < 1e-6:
+        return None
+    z = np.arctanh(max(-0.999, min(0.999, float((P * T).sum()) / d)))
+    return float(z) * float(np.sqrt(n - 3))
+
+
+def _refine_pt(src, scale, px, py, cache=None):
+    """单点两段细化（粗 ±2px → 细 ±1px），返回 (fisher, x, y)"""
+    if cache is not None:
+        hit = cache.get((scale, px, py))
+        if hit is not None:
+            return hit
+    best, bx, by = None, px, py
+    for stage in (_REFINE_COARSE, _REFINE_FINE):
+        base = (bx, by)
+        for ox, oy in stage:
+            v = _ncc_at(src, scale, base[0] + ox, base[1] + oy)
+            if v is not None and (best is None or v > best):
+                best, bx, by = v, base[0] + ox, base[1] + oy
+    out = (best, bx, by)
+    if cache is not None:
+        cache[(scale, px, py)] = out
+    return out
+
+
+def _tri_score(src, scale, tri, cache=None):
+    """三角形三点在同一尺度下的 Fisher 显著性总分（越大越好，+细化）"""
+    total = 0.0
+    out = []
+    for px, py in tri:
+        v, bx, by = _refine_pt(src, scale, px, py, cache)
+        if v is None:
+            return None, None
+        total += v
+        out.append((bx, by))
+    return total, np.float32(out)
+
+
+def _predict_thirds(xa, ya, xb, yb, ver):
+    """把 AB 映射到版式定位三角形的一条边，把第三顶点反投回图像。
+
+    版式定位三角形经整数晶格取整并非严格等边，直接旋 60° 会偏出数像素；
+    这里用相似变换（含镜像）反投，预测才是精确的。
+    """
+    canon = np.float64(get_layout(ver).ANCHOR_PT)
+    za, zb = complex(xa, ya), complex(xb, yb)
+    out = []
+    for perm in ((0, 1, 2), (0, 2, 1), (1, 0, 2),
+                 (1, 2, 0), (2, 0, 1), (2, 1, 0)):
+        z1 = complex(canon[perm[0]][0], canon[perm[0]][1])
+        z2 = complex(canon[perm[1]][0], canon[perm[1]][1])
+        z3 = complex(canon[perm[2]][0], canon[perm[2]][1])
+        for mir in (False, True):
+            c1, c2, c3 = ((z.conjugate() if mir else z) for z in (z1, z2, z3))
+            den = c2 - c1
+            if abs(den) < 1e-9:
+                continue
+            alpha = (zb - za) / den
+            cz = za + alpha * (c3 - c1)
+            out.append((cz.real, cz.imag))
+    return out
+
+
+def _tri_shape_ok(tri):
+    """版式定位三角形的边长比硬校验。
+
+    整数晶格取整后三边为 48 : 48.3735 : 48.3735（T 倍，v0/v6/v7 一致），
+    即 min/max ≈ 0.9923、mid/max = 1；轻度透视只拉歪 ~2%。
+    「2 真 + 1 假峰」杂交三角形边长比可到 0.85，在此出局。"""
+    ds = sorted(float(np.linalg.norm(tri[i] - tri[j]))
+                for i, j in ((0, 1), (0, 2), (1, 2)))
+    if ds[0] < 24:
+        return False
+    return (0.90 <= ds[0] / ds[2] <= 1.12
+            and 0.92 <= ds[1] / ds[2] <= 1.08)
+
+
+def find_anchors(inv, top_k=3):
+    """多尺度定位标检测，返回 top-K 候选 (三角形, 图像尺度)。
+
+    - 模糊增强抑制抗锯齿相位差；
+    - 任意两个锚点成峰即可：第三点由等边几何预测，不要求进峰池；
+    - 成对距离 × 版本 RING 反推精确尺度重新评分，消灭尺度量化误差；
+    - 最终交给格式区 CRC 与 RS 伴随式硬校验仲裁。
+    """
+    h, w = inv.shape[:2]
+    f = 1.0
+    src = inv
+    if max(h, w) > SEARCH_MAX:
+        f = SEARCH_MAX / float(max(h, w))
+        src = cv2.resize(inv, (max(1, int(w * f)), max(1, int(h * f))),
+                         interpolation=cv2.INTER_AREA)
+    src = cv2.GaussianBlur(src, (3, 3), 0)
+
+    raw = []
+    for scale in TPL_SCALES:
+        tb, msk, s, energy = _tpl_scaled(scale)
+        if tb.shape[0] > src.shape[0] or tb.shape[1] > src.shape[1]:
+            continue
+        res = cv2.matchTemplate(src, tb, cv2.TM_SQDIFF, mask=msk)
+        wmap = res.copy()
+        for _ in range(PEAKS_PER_SCALE):
+            mn, _, loc, _ = cv2.minMaxLoc(wmap)
+            raw.append((loc[0] + s, loc[1] + s, mn / energy, scale))
+            k = max(4, int(s * 0.95))
+            cv2.rectangle(wmap, (loc[0] - k, loc[1] - k),
+                          (loc[0] + k, loc[1] + k), 1e9, -1)
+    # 同一物理锚点常在多个尺度成峰：按位置去重，只留分最好的
     peaks = []
-    for _ in range(16):
-        mn, _, loc, _ = cv2.minMaxLoc(w)
-        peaks.append((loc[0] + s, loc[1] + s, mn))
-        k = int(s * 0.95)
-        cv2.rectangle(w, (loc[0] - k, loc[1] - k),
-                      (loc[0] + k, loc[1] + k), 1e9, -1)
-    # 从候选里挑最接近等边三角形、且匹配分最低的三元组
-    best = None
+    for p in sorted(raw, key=lambda t: t[2]):
+        if any(np.hypot(p[0] - q[0], p[1] - q[1]) < 14 for q in peaks):
+            continue
+        peaks.append(p)
+        if len(peaks) >= 48:      # 真锚点稳定排进前几名，48 足够
+            break
+
+    def scale_variants(d, la, lb):
+        """成对距离 + 版本 RING → (精确图像尺度, 版本) 候选"""
+        out = []
+        for ver, r in VERSIONS.items():
+            s_v = d / (ANCHOR_SIDE_UNIT * (r[0] - 1))
+            if 0.08 <= s_v <= 2.6 and (abs(s_v / la - 1) < 0.45
+                                       or abs(s_v / lb - 1) < 0.45):
+                out.append((s_v, ver))
+        return out
+
+    cands = []
+    refine_cache = {}
+    # 机制 A：成对锚点 + 版式几何反投第三点（容得下一个锚点整体漏检）
+    for a in range(len(peaks)):
+        xa, ya, sa, la = peaks[a]
+        for b in range(a + 1, len(peaks)):
+            xb, yb, sb, lb = peaks[b]
+            if abs(la - lb) > 0.45 * max(la, lb):
+                continue
+            d = float(np.hypot(xb - xa, yb - ya))
+            if d < 24:
+                continue
+            for s_v, ver in scale_variants(d, la, lb):
+                # 先把 A、B 细化到位，再从细化后的点反投第三点：
+                # 峰位 2px 误差会让预测点偏出数像素，必须先修正
+                na2, xa2, ya2 = _refine_pt(src, s_v, xa, ya, refine_cache)
+                nb2, xb2, yb2 = _refine_pt(src, s_v, xb, yb, refine_cache)
+                if na2 is None or nb2 is None:
+                    continue
+                seen = []
+                for cx, cy in _predict_thirds(xa2, ya2, xb2, yb2, ver):
+                    if not (0 <= cx < src.shape[1] and 0 <= cy < src.shape[0]):
+                        continue
+                    if any(np.hypot(cx - q[0], cy - q[1]) < 10 for q in seen):
+                        continue
+                    seen.append((cx, cy))
+                    nc3, cx2, cy2 = _refine_pt(src, s_v, cx, cy, refine_cache)
+                    if nc3 is not None:
+                        tri3 = np.float32([[xa2, ya2], [xb2, yb2], [cx2, cy2]])
+                        if _tri_shape_ok(tri3):
+                            cands.append((na2 + nb2 + nc3, tri3, s_v))
+    # 机制 B：三峰直取（容得下轻度透视把等边关系拉歪）
     for a in range(len(peaks)):
         for b in range(a + 1, len(peaks)):
             for c in range(b + 1, len(peaks)):
-                tri = np.array([peaks[a][:2], peaks[b][:2], peaks[c][:2]], np.float32)
-                d = sorted(np.linalg.norm(tri[i] - tri[j])
-                           for i, j in ((0, 1), (0, 2), (1, 2)))
-                if d[0] < 1 or not (0.88 < d[0] / d[2] < 1.13):
+                tri = np.float32([peaks[a][:2], peaks[b][:2], peaks[c][:2]])
+                ds = sorted(float(np.linalg.norm(tri[i] - tri[j]))
+                            for i, j in ((0, 1), (0, 2), (1, 2)))
+                if ds[0] < 24 or not _tri_shape_ok(tri):
                     continue
-                score = peaks[a][2] + peaks[b][2] + peaks[c][2]
-                if best is None or score < best[0]:
-                    best = (score, tri)
-    # 不做绝对分数阈值：旋转/退化会整体抬高匹配分，
-    # 后续 12 种对称变换 + 格式区 CRC + RS 伴随式硬校验才是可靠的仲裁
-    if best is None:
+                ls = [peaks[a][3], peaks[b][3], peaks[c][3]]
+                if max(ls) > 1.45 * min(ls):
+                    continue
+                for s_v, _ver in scale_variants(ds[2], min(ls), max(ls)):
+                    score, tri_r = _tri_score(src, s_v, tri, refine_cache)
+                    if score is not None:
+                        cands.append((score, tri_r, s_v))
+
+    if not cands:
         raise ValueError("定位标未找到或几何关系不成立")
-    return best[1]
+    cands.sort(key=lambda t: -t[0])          # Fisher 显著性越大越像
+    picked = []
+    for score, tri, s_v in cands:
+        if any(max(min(np.linalg.norm(p - q) for q in acc) for p in tri) < 14
+               for acc in picked):
+            continue
+        picked.append((tri / f, s_v / f))
+        if len(picked) >= top_k:
+            break
+    return picked
 
 
-def estimate_versions(pts):
-    """定位标三角形边长 = ANCHOR_SIDE_UNIT·(RING−1) → 估计版本候选顺序"""
+def estimate_versions(pts, scale=1.0):
+    """定位标三角形边长 = ANCHOR_SIDE_UNIT·(RING−1)·图像尺度 → 估计版本候选顺序"""
     d = float(np.mean([
         np.linalg.norm(pts[i] - pts[j]) for i, j in ((0, 1), (0, 2), (1, 2))]))
-    r_est = d / ANCHOR_SIDE_UNIT + 1.0
+    r_est = d / (ANCHOR_SIDE_UNIT * max(scale, 1e-6)) + 1.0
     return sorted(VERSIONS, key=lambda v: abs(VERSIONS[v][0] - r_est))
 
 
@@ -503,52 +729,102 @@ def candidate_transforms(pts, lay):
     return out
 
 
+def _estimate_rot60(src):
+    """灰度梯度方向（模 60° 折叠）加权直方图 → 主轴偏角 ∈ (-30°, 30°]。
+
+    六边形格线的梯度法线成 60° 等角族；不经二值化（锯齿会把角拉向 30° 整倍数），
+    ksize=5 Sobel 直接测灰度梯度，偏角误差 < 1.1°。返回 (偏角, 置信度)。"""
+    gx = cv2.Sobel(src, cv2.CV_32F, 1, 0, ksize=5)
+    gy = cv2.Sobel(src, cv2.CV_32F, 0, 1, ksize=5)
+    mag = np.hypot(gx, gy)
+    thr = float(np.percentile(mag, 90))
+    sel = mag > thr
+    if int(sel.sum()) < 100:
+        return 0.0, 0.0
+    a = np.degrees(np.arctan2(gy[sel], gx[sel])) % 60.0
+    hist, _ = np.histogram(a, bins=120, range=(0.0, 60.0), weights=mag[sel])
+    ker = np.array([0.25, 0.5, 0.25])
+    hs = np.convolve(np.concatenate([hist[-2:], hist, hist[:2]]), ker, 'same')[2:-2]
+    k = int(np.argmax(hs))
+    y0, y1, y2 = float(hs[(k - 1) % 120]), float(hs[k]), float(hs[(k + 1) % 120])
+    den = y0 - 2 * y1 + y2
+    delta = 0.5 * (y0 - y2) / den if abs(den) > 1e-9 else 0.0
+    peak = (k + delta + 0.5) * 0.5
+    conf = float(hs[k] / max(hs.mean(), 1e-9))
+    return ((peak + 30.0) % 60.0) - 30.0, conf
+
+
+def _prealign(img):
+    """任意旋转回正到轴对齐（模 60°）。
+
+    旋转角离 60° 对称轴越远（25°/30°）轴对齐模板越失配，先估主轴偏角再反向回转；
+    残余的 60° 整倍数无所谓——定位簇 6 阶对称，12 种对称由 candidate_transforms 兜底。"""
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    h, w = gray.shape[:2]
+    src = gray
+    if max(h, w) > SEARCH_MAX:
+        f = SEARCH_MAX / float(max(h, w))
+        src = cv2.resize(gray, (max(1, int(w * f)), max(1, int(h * f))),
+                         interpolation=cv2.INTER_AREA)
+    src = cv2.GaussianBlur(src, (3, 3), 0)
+    est, conf = _estimate_rot60(src)
+    if abs(est) > 3.0 and conf > 1.5:
+        bv = (255, 255, 255) if img.ndim == 3 else 255
+        M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), est, 1.0)
+        img = cv2.warpAffine(img, M, (w, h),
+                             flags=cv2.INTER_LINEAR, borderValue=bv)
+    return img
+
+
 def decode(img):
     if img.ndim == 3:
         img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    img = _prealign(img)
     _, bw = cv2.threshold(img, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     inv = 255 - bw
-    pts = find_anchors(inv)
     rad = max(2, int(0.22 * SIZE))
 
-    for ver in estimate_versions(pts):
-        lay = get_layout(ver)
-        for dst, rot, mirror in candidate_transforms(pts, lay):
-            A = cv2.getAffineTransform(pts[np.argsort(np.arctan2(
-                pts[:, 1] - pts.mean(axis=0)[1], pts[:, 0] - pts.mean(axis=0)[0]))], dst)
-            warp = cv2.warpAffine(inv, A, (lay.CANVAS, lay.CANVAS),
-                                  flags=cv2.INTER_LINEAR)
+    for pts, scale in find_anchors(inv, top_k=6):
+        for ver in estimate_versions(pts, scale):
+            lay = get_layout(ver)
+            for dst, rot, mirror in candidate_transforms(pts, lay):
+                A = cv2.getAffineTransform(pts[np.argsort(np.arctan2(
+                    pts[:, 1] - pts.mean(axis=0)[1],
+                    pts[:, 0] - pts.mean(axis=0)[0]))], dst)
+                warp = cv2.warpAffine(inv, A, (lay.CANVAS, lay.CANVAS),
+                                      flags=cv2.INTER_LINEAR)
 
-            def bit_at(i):
-                x, y = lay.PT[i]
-                xi, yi = int(round(x)), int(round(y))
-                return 1 if warp[yi - rad:yi + rad + 1,
-                                 xi - rad:xi + rad + 1].mean() > 100 else 0
+                def bit_at(i, _lay=lay, _warp=warp, _rad=rad):
+                    x, y = _lay.PT[i]
+                    xi, yi = int(round(x)), int(round(y))
+                    return 1 if _warp[yi - _rad:yi + _rad + 1,
+                                      xi - _rad:xi + _rad + 1].mean() > 100 else 0
 
-            fa = [bit_at(i) for i in lay.FMT_A]
-            fbb = [bit_at(i) for i in lay.FMT_B]
-            vote = [fa[t] if fa[t] == fbb[t] else (fa[t] if t % 2 == 0 else fbb[t])
-                    for t in range(16)]
-            try:
-                fver, ecl, mid = fmt_read(vote)
-            except ValueError:
-                continue
-            if fver != ver:
-                continue
-            bits = [bit_at(i) ^ mask_bit(mid, *lay.CELLS[i]) for i in lay.DATA_IDX]
-            code = [int("".join(map(str, bits[t:t + 8])), 2)
-                    for t in range(0, len(bits), 8)]
-            try:
-                data, nerr = rs_decode(code, lay.NSYM)
-            except ValueError:
-                continue
-            ln = (data[0] << 8) | data[1]
-            try:
-                text = bytes(data[2:2 + ln]).decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            return text, {"mask": mid, "ecl": ecl, "ver": ver, "rs_fixed": nerr,
-                          "rot": rot, "mirror": mirror}
+                fa = [bit_at(i) for i in lay.FMT_A]
+                fbb = [bit_at(i) for i in lay.FMT_B]
+                vote = [fa[t] if fa[t] == fbb[t] else (fa[t] if t % 2 == 0 else fbb[t])
+                        for t in range(16)]
+                try:
+                    fver, ecl, mid = fmt_read(vote)
+                except ValueError:
+                    continue
+                if fver != ver:
+                    continue
+                bits = [bit_at(i) ^ mask_bit(mid, *lay.CELLS[i])
+                        for i in lay.DATA_IDX]
+                code = [int("".join(map(str, bits[t:t + 8])), 2)
+                        for t in range(0, len(bits), 8)]
+                try:
+                    data, nerr = rs_decode(code, lay.NSYM)
+                except ValueError:
+                    continue
+                ln = (data[0] << 8) | data[1]
+                try:
+                    text = bytes(data[2:2 + ln]).decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                return text, {"mask": mid, "ecl": ecl, "ver": ver,
+                              "rs_fixed": nerr, "rot": rot, "mirror": mirror}
     raise ValueError("解码失败")
 
 
