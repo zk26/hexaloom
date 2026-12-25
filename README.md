@@ -4,8 +4,10 @@
 全部由同一个尖顶六边形拼成，码面里没有圆形、没有方形、没有 QR 回字定位符。
 自带 GF(2⁸) Reed-Solomon 纠错与 12 种对称解码。
 
-- **在线生成**（官网，纯前端零依赖）：<https://zk26.github.io/hexaloom>
+- **演示地址**（在线生成器，支持 DIY 配色 / 样式 / SVG·PNG 导出）：<https://zk26.github.io/hexaloom/>
 - **设计说明**：[设计说明.md](设计说明.md)
+
+> 本仓库只含源代码与使用说明；生成网页单独部署，地址见上。
 
 ## 特性
 
@@ -47,28 +49,17 @@ python hexaloom.py --selftest
 hexaloom/
 ├── hexaloom.py            # 编解码核心 + CLI（numpy + opencv）
 ├── 设计说明.md             # 版式参数、编码/解码管线、改法
-├── docs/                  # 生成官网（GitHub Pages 直接可用）
-│   ├── index.html
-│   ├── css/style.css
-│   └── js/
-│       ├── hexaloom.js    # JS 编码内核 + 六边形渲染（与 Python 位流一致）
-│       └── app.js         # 生成器交互
+├── requirements.txt
 └── .github/workflows/sync-release-gitee.yml   # Release 同步到 Gitee
 ```
 
-## 前端引用
+## 在线生成器（演示地址）
 
-`docs/js/hexaloom.js` 无任何依赖，浏览器直接可用：
+网页版生成器部署在演示地址，支持：
 
-```html
-<script src="docs/js/hexaloom.js"></script>
-<canvas id="c"></canvas>
-<script>
-  const { bits, mask } = Hexaloom.encode("你的文本");
-  Hexaloom.render(document.getElementById('c'), bits, mask,
-                  { theme: 'jade', pixelSize: 880 });
-</script>
-```
+- 4 种主题预设 + 自定义配色（渐变起止色 / 外圈 / 背景）
+- 数据格风格（分离蜂窝 / 实心 / 线框 / 内点）、格线与白缝粗细、外圈样式、静区
+- PNG / SVG 导出，实时预览
 
 ## 发布与镜像
 

@@ -8,3 +8,6 @@ hexaloom_ink.png
 hexaloom_neon.png
 hexaloom.png
 .DS_Store
+
+# 网页由作者自行部署，不随源码仓库上传
+docs/
