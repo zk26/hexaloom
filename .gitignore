@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+_tmp_hex.jpg
+hexaloom_color.png
+hexaloom_ink.png
+hexaloom_neon.png
+hexaloom.png
+.DS_Store
