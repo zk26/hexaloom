@@ -6,8 +6,13 @@ HexaLoom（六织码）—— 全六边形拼接的二维条码
     · 外圈：一圈实心小六边形，拼成一个大六边形轮廓
     · 内部：尖顶小六边形按轴向坐标 (q,r) 蜂窝铺满，实心=1 / 描边空心=0
     · 定位标：三个「六边形里套六边形」的 7 格簇，构成等边三角形
-    · 格式标：内环上固定 32 格，双份备份 + CRC-6
+    · 格式区：内环上固定 32 格，双份备份 + CRC-6，携带【版本号 + 纠错等级 + 掩模】
     · 数据标、时序、边框，全部是小六边形，没有任何圆形/方形/回字
+
+多版本（容量）：
+    版本 v0..v7 由小到大，encode 不指定版本时自动选最小可容纳版本；
+    decode 由定位标三角形边长估计版本，再由格式区 CRC 硬校验确认。
+    v7 有效载荷约 2.9KB，与普通二维码最大容量同量级。
 
 编码自带 GF(2^8) Reed-Solomon 纠错；解码用三点仿射 + 12 种对称变换遍历，
 由格式区 CRC 与 RS 伴随式硬校验共同定朝向。
@@ -155,22 +160,26 @@ def rs_decode(msg, nsym):
 # ============================================================
 # 1. 六边形几何：唯一的画笔
 # ============================================================
-CANVAS = 880
-CX = CY = CANVAS / 2
 SIZE = 16.0                  # 小六边形中心到顶点的距离
 SQ3 = np.sqrt(3.0)
-RING = 12                    # 大六边形半径（格数），总格 = 3R(R+1)+1
-NSYM = 12                    # RS 校验字节 → 可纠 6 字节
 LINE = 2                     # 六边形描边宽度
 GAP = 2.6                    # 实心格与格线之间的白缝，保证每格都是独立六边形
 
 ANG = np.deg2rad(60 * np.arange(6) + 30)     # 尖顶六边形顶点角
 UNIT = np.array([np.cos(ANG), np.sin(ANG)]).T  # 6 顶点单位向量
 
+DIRS = [(1, 0), (1, -1), (0, -1), (-1, 0), (-1, 1), (0, 1)]
 
-def axial(q, r):
-    """轴向坐标 → 画布像素（尖顶蜂窝）"""
-    return CX + SIZE * SQ3 * (q + r / 2), CY + SIZE * 1.5 * r
+# 整数蜂窝晶格：格点中心全部落在整数像素上，
+# 任意位置的六边形（尤其定位簇）像素级一致，模板匹配精确命中
+U_STEP = int(round(SIZE * SQ3))          # 28：q 方向步长
+V_STEP_X = int(round(SIZE * SQ3 / 2))    # 14：r 方向 x 分量
+V_STEP_Y = int(round(SIZE * 1.5))        # 24：r 方向 y 分量
+ANCHOR_SIDE_UNIT = float(np.hypot(U_STEP + V_STEP_X, V_STEP_Y))  # 定位三角形边长/T
+
+
+def hex_distance(q, r):
+    return max(abs(q), abs(r), abs(q + r))
 
 
 def hex_poly(cx, cy, scale=SIZE):
@@ -182,43 +191,80 @@ def hex_ring_poly(cx, cy, scale, line=LINE):
     return hex_poly(cx, cy, scale), hex_poly(cx, cy, scale - line)
 
 
-def hex_distance(q, r):
-    return max(abs(q), abs(r), abs(q + r))
+def axial(q, r, cx=440.0, cy=440.0):
+    """轴向坐标 → 画布像素（尖顶蜂窝）"""
+    return cx + SIZE * SQ3 * (q + r / 2), cy + SIZE * 1.5 * r
 
 
-DIRS = [(1, 0), (1, -1), (0, -1), (-1, 0), (-1, 1), (0, 1)]
+# ============================================================
+# 1b. 多版本表：RING（蜂窝半径）/ NSYM（RS 校验字节）
+# ============================================================
+VERSIONS = {
+    0: (12, 12),     # 载荷  32 B —— 兼容最初版式
+    1: (16, 20),     # 载荷  64 B
+    2: (22, 36),     # 载荷 131 B
+    3: (30, 64),     # 载荷 256 B
+    4: (40, 96),     # 载荷 483 B
+    5: (54, 140),    # 载荷 927 B
+    6: (72, 200),    # 载荷 1711 B
+    7: (90, 260),    # 载荷 2738 B —— 与普通二维码最大容量同量级
+}
+MAX_VER = max(VERSIONS)
 
-# 全部格点：按 (q, r) 字典序固定，顺序本身是私有特征
-CELLS = [(q, r) for r in range(-RING, RING + 1)
-         for q in range(-RING, RING + 1)
-         if hex_distance(q, r) <= RING]
-POS = {c: i for i, c in enumerate(CELLS)}
-PT = [axial(q, r) for q, r in CELLS]
-DIST = [hex_distance(q, r) for q, r in CELLS]
 
-# 三个定位簇中心：半径 RING-1 的三个互不相邻的角，构成等边三角形
-T = RING - 1
-ANCHOR_AX = [(T, 0), (-T, T), (0, -T)]
-ANCHOR_IDX = [POS[a] for a in ANCHOR_AX]
-ANCHOR_PT = [PT[i] for i in ANCHOR_IDX]
-ANCHOR_SET = set()
-for q, r in ANCHOR_AX:
-    ANCHOR_SET.add(POS[(q, r)])
-    for dq, dr in DIRS:
-        ANCHOR_SET.add(POS[(q + dq, r + dr)])
+class Layout:
+    """单个版本的全部版式常量。格点按 (q, r) 字典序固定，顺序本身是私有特征。"""
 
-# 外圈：拼出大六边形轮廓
-EDGE = {i for i, d in enumerate(DIST) if d == RING}
-# 内环（RING-1）上除定位簇外的格，取 32 个做格式区，交错分成 A/B 两份
-INNER = [i for i, d in enumerate(DIST) if d == RING - 1 and i not in ANCHOR_SET]
-FMT_IDX = INNER[:32]
-FMT_A, FMT_B = FMT_IDX[0::2], FMT_IDX[1::2]
+    def __init__(self, ver):
+        if ver not in VERSIONS:
+            raise ValueError(f"未知版本 v{ver}")
+        self.ver = ver
+        self.RING, self.NSYM = VERSIONS[ver]
+        R = self.RING
+        # 边长取偶：保证 CX/CY 为整数，定位标模板匹配不会出现半像素错位
+        self.CANVAS = (int(round(SIZE * SQ3 * 2 * R + 214)) // 2) * 2   # v0 = 880
+        self.CX = self.CY = self.CANVAS // 2
 
-FUNC = set(EDGE) | ANCHOR_SET | set(FMT_IDX)
-DATA_IDX = [i for i in range(len(CELLS)) if i not in FUNC]
-DATA_IDX = DATA_IDX[:(len(DATA_IDX) // 8) * 8]
-NBYTES = len(DATA_IDX) // 8
-K = NBYTES - NSYM
+        self.CELLS = [(q, r) for r in range(-R, R + 1)
+                      for q in range(-R, R + 1)
+                      if hex_distance(q, r) <= R]
+        self.POS = {c: i for i, c in enumerate(self.CELLS)}
+        self.PT = [(self.CX + q * U_STEP + r * V_STEP_X,
+                    self.CY + r * V_STEP_Y) for q, r in self.CELLS]
+        self.DIST = [hex_distance(q, r) for q, r in self.CELLS]
+
+        T = R - 1
+        self.ANCHOR_AX = [(T, 0), (-T, T), (0, -T)]
+        self.ANCHOR_IDX = [self.POS[a] for a in self.ANCHOR_AX]
+        self.ANCHOR_PT = [self.PT[i] for i in self.ANCHOR_IDX]
+        self.ANCHOR_SET = set()
+        for q, r in self.ANCHOR_AX:
+            self.ANCHOR_SET.add(self.POS[(q, r)])
+            for dq, dr in DIRS:
+                self.ANCHOR_SET.add(self.POS[(q + dq, r + dr)])
+
+        self.EDGE = {i for i, d in enumerate(self.DIST) if d == R}
+        self.INNER = [i for i, d in enumerate(self.DIST)
+                      if d == R - 1 and i not in self.ANCHOR_SET]
+        self.FMT_IDX = self.INNER[:32]
+        self.FMT_A = self.FMT_IDX[0::2]
+        self.FMT_B = self.FMT_IDX[1::2]
+
+        FUNC = set(self.EDGE) | self.ANCHOR_SET | set(self.FMT_IDX)
+        self.DATA_IDX = [i for i in range(len(self.CELLS)) if i not in FUNC]
+        self.DATA_IDX = self.DATA_IDX[:(len(self.DATA_IDX) // 8) * 8]
+        self.NBYTES = len(self.DATA_IDX) // 8
+        self.K = self.NBYTES - self.NSYM
+        self.DPOS = {idx: t for t, idx in enumerate(self.DATA_IDX)}
+
+
+_LAYOUTS = {}
+
+
+def get_layout(ver):
+    if ver not in _LAYOUTS:
+        _LAYOUTS[ver] = Layout(ver)
+    return _LAYOUTS[ver]
 
 
 # ============================================================
@@ -227,8 +273,9 @@ K = NBYTES - NSYM
 FMT_CRC_POLY = 0b1100001
 
 
-def fmt_bits(ecl, mid):
-    v = (ecl << 3) | mid
+def fmt_bits(ver, ecl, mid):
+    """格式位 16 bit = 版本(4) + 纠错等级(3) + 掩模(3) + CRC-6"""
+    v = ((ver & 0xF) << 6) | ((ecl & 0x7) << 3) | (mid & 0x7)
     work = v << 6
     for bit in range(15, 5, -1):
         if work & (1 << bit):
@@ -247,7 +294,7 @@ def fmt_read(bits):
             d ^= FMT_CRC_POLY << (bit - 6)
     if d != 0:
         raise ValueError("格式区 CRC 失败")
-    return (v >> 3) & 0x7, v & 0x7
+    return (v >> 6) & 0xF, (v >> 3) & 0x7, v & 0x7
 
 
 def mask_bit(mid, q, r):
@@ -260,19 +307,16 @@ def mask_bit(mid, q, r):
     return ((q - r) // 3 + r) % 2
 
 
-DPOS = {idx: t for t, idx in enumerate(DATA_IDX)}
-
-
-def penalty(bits, mid):
+def penalty(bits, mid, lay):
     """六邻域自定义惩罚：同色相邻 / 深浅失衡"""
     p, dark = 0, 0
-    for t, i in enumerate(DATA_IDX):
-        q, r = CELLS[i]
+    for t, i in enumerate(lay.DATA_IDX):
+        q, r = lay.CELLS[i]
         v = bits[t] ^ mask_bit(mid, q, r)
         dark += v
         for dq, dr in DIRS:
-            ni = POS.get((q + dq, r + dr))
-            nt = DPOS.get(ni)
+            ni = lay.POS.get((q + dq, r + dr))
+            nt = lay.DPOS.get(ni)
             if nt is not None and bits[nt] ^ mask_bit(mid, q + dq, r + dr) == v:
                 p += 1
     p += int(abs(dark / len(bits) - 0.5) * 400)
@@ -282,20 +326,31 @@ def penalty(bits, mid):
 # ============================================================
 # 3. 编码
 # ============================================================
-def encode(text):
+def encode(text, ver=None):
+    """返回 (bits, mid, penalty, ver)。ver=None 时自动选最小可容纳版本。"""
     raw = text.encode("utf-8")
-    if len(raw) + 2 > K:
-        raise ValueError(f"容量 {K} 字节，当前需要 {len(raw) + 2}")
+    if ver is None:
+        for v in sorted(VERSIONS):
+            if len(raw) + 2 <= get_layout(v).K:
+                ver = v
+                break
+        else:
+            raise ValueError(
+                f"超过最大容量 {get_layout(MAX_VER).K - 2} 字节，"
+                f"当前需要 {len(raw)}")
+    lay = get_layout(ver)
+    if len(raw) + 2 > lay.K:
+        raise ValueError(f"版本 v{ver} 容量 {lay.K} 字节，当前需要 {len(raw) + 2}")
     payload = [len(raw) >> 8, len(raw) & 0xFF] + list(raw)
-    payload += [0] * (K - len(payload))
-    code = rs_encode(payload, NSYM)
+    payload += [0] * (lay.K - len(payload))
+    code = rs_encode(payload, lay.NSYM)
     bits = [(b >> (7 - t)) & 1 for b in code for t in range(8)]
     best = None
     for mid in range(4):
-        p = penalty(bits, mid)
+        p = penalty(bits, mid, lay)
         if best is None or p < best[0]:
             best = (p, mid)
-    return bits, best[1], best[0]
+    return bits, best[1], best[0], ver
 
 
 # ============================================================
@@ -309,11 +364,12 @@ THEMES = {
 }
 
 
-def accent(q, r, theme="jade"):
+def accent(q, r, theme="jade", lay=None):
     """深色系 HSV 渐变，明度上限 0.44 保证与白底对比度 ≥4:1"""
+    R = lay.RING if lay is not None else 12
     h0, h1, v0, v1, _ = THEMES[theme]
-    hue = h0 + (h1 - h0) * ((q + RING) / (2 * RING))
-    val = v0 + (v1 - v0) * ((r + RING) / (2 * RING))
+    hue = h0 + (h1 - h0) * ((q + R) / (2 * R))
+    val = v0 + (v1 - v0) * ((r + R) / (2 * R))
     hsv = np.uint8([[[int(hue / 2), 185, int(val * 255)]]])
     b, g, rr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)[0, 0]
     return (int(b), int(g), int(rr))
@@ -333,36 +389,37 @@ def draw_hex(img, cx, cy, value, color, scale=SIZE, frame=None):
         cv2.fillPoly(img, [hex_poly(cx, cy, scale - GAP)], color)
 
 
-def render(bits, mid, colorize=False, theme="jade"):
-    img = np.full((CANVAS, CANVAS, 3) if colorize else (CANVAS, CANVAS),
+def render(bits, mid, colorize=False, theme="jade", lay=None):
+    lay = lay if lay is not None else get_layout(0)
+    img = np.full((lay.CANVAS, lay.CANVAS, 3) if colorize else (lay.CANVAS, lay.CANVAS),
                   255, np.uint8)
     accent_col = THEMES[theme][4]
     anchor_col = accent_col if colorize else 0
     edge_col = accent_col if colorize else 0
     white = (255, 255, 255) if colorize else 255
 
-    fb = fmt_bits(3, mid)
-    bmap = {i: bits[t] ^ mask_bit(mid, *CELLS[i]) for t, i in enumerate(DATA_IDX)}
-    for t, i in enumerate(FMT_A + FMT_B):
+    fb = fmt_bits(lay.ver, 3, mid)
+    bmap = {i: bits[t] ^ mask_bit(mid, *lay.CELLS[i]) for t, i in enumerate(lay.DATA_IDX)}
+    for t, i in enumerate(lay.FMT_A + lay.FMT_B):
         bmap[i] = fb[t % 16]
 
     # (a) 外圈：一圈实心小六边形，拼成大六边形轮廓
-    for i in sorted(EDGE):
-        x, y = PT[i]
+    for i in sorted(lay.EDGE):
+        x, y = lay.PT[i]
         draw_hex(img, x, y, 1, edge_col)
 
     # (b) 内部数据 / 格式：实心=1，描边空心=0，格格都是六边形
-    for i, (x, y) in enumerate(PT):
+    for i, (x, y) in enumerate(lay.PT):
         if i in bmap:
-            q, r = CELLS[i]
+            q, r = lay.CELLS[i]
             draw_hex(img, x, y, bmap[i],
-                     accent(q, r, theme) if colorize else 0)
+                     accent(q, r, theme, lay) if colorize else 0)
 
     # (c) 定位标：六边形簇，外圈 6 格实心 + 中心空心 = 「六边形里套六边形」
-    for q, r in ANCHOR_AX:
-        ax, ay = axial(q, r)
+    for q, r in lay.ANCHOR_AX:
+        ax, ay = lay.PT[lay.POS[(q, r)]]
         for dq, dr in DIRS:
-            x, y = axial(q + dq, r + dr)
+            x, y = lay.PT[lay.POS[(q + dq, r + dr)]]
             draw_hex(img, x, y, 1, anchor_col)
         outer, inner = hex_ring_poly(ax, ay, SIZE * 0.72)
         cv2.fillPoly(img, [outer], anchor_col)
@@ -371,21 +428,21 @@ def render(bits, mid, colorize=False, theme="jade"):
 
 
 # ============================================================
-# 5. 解码
+# 5. 解码（多版本自动识别）
 # ============================================================
 def anchor_template():
-    """定位簇的局部图案 + 六边形掩模：只让簇区域参与匹配"""
+    """定位簇的局部图案 + 形状掩模：只让簇的笔画像素参与匹配，
+    且簇图案按整数晶格绘制，与任意位置的渲染像素级一致。"""
     s = int(SIZE * 3.4)
     t = np.full((2 * s, 2 * s), 255, np.uint8)
     for dq, dr in DIRS:
-        x, y = axial(dq, dr)
-        draw_hex(t, s + (x - CX), s + (y - CY), 1, 0)
+        draw_hex(t, s + dq * U_STEP + dr * V_STEP_X, s + dr * V_STEP_Y, 1, 0)
     outer, inner = hex_ring_poly(s, s, SIZE * 0.72)
     cv2.fillPoly(t, [outer], 0)
     cv2.fillPoly(t, [inner], 255)
-    msk = np.zeros((2 * s, 2 * s), np.uint8)
-    cv2.fillPoly(msk, [hex_poly(s, s, SIZE * 2.75)], 255)
-    return 255 - t, msk, s      # 转到反相域：深色=255
+    shapes = 255 - t                          # 反相域：深色=255
+    msk = cv2.dilate(shapes, np.ones((5, 5), np.uint8), iterations=1)
+    return shapes, msk, s
 
 
 def find_anchors(inv):
@@ -393,10 +450,10 @@ def find_anchors(inv):
     res = cv2.matchTemplate(inv, tpl, cv2.TM_SQDIFF, mask=msk)
     w = res.copy()
     peaks = []
-    for _ in range(8):
+    for _ in range(16):
         mn, _, loc, _ = cv2.minMaxLoc(w)
         peaks.append((loc[0] + s, loc[1] + s, mn))
-        k = int(s * 0.85)
+        k = int(s * 0.95)
         cv2.rectangle(w, (loc[0] - k, loc[1] - k),
                       (loc[0] + k, loc[1] + k), 1e9, -1)
     # 从候选里挑最接近等边三角形、且匹配分最低的三元组
@@ -419,13 +476,21 @@ def find_anchors(inv):
     return best[1]
 
 
-def candidate_transforms(pts):
+def estimate_versions(pts):
+    """定位标三角形边长 = ANCHOR_SIDE_UNIT·(RING−1) → 估计版本候选顺序"""
+    d = float(np.mean([
+        np.linalg.norm(pts[i] - pts[j]) for i, j in ((0, 1), (0, 2), (1, 2))]))
+    r_est = d / ANCHOR_SIDE_UNIT + 1.0
+    return sorted(VERSIONS, key=lambda v: abs(VERSIONS[v][0] - r_est))
+
+
+def candidate_transforms(pts, lay):
     """等边三角形有 6 旋转 × 2 手性 = 12 种对称，逐个试，交给 CRC/RS 裁决"""
     center = pts.mean(axis=0)
     ang = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
     order = np.argsort(ang)
     p = pts[order]
-    canon = np.float32(ANCHOR_PT)
+    canon = np.float32(lay.ANCHOR_PT)
     cc = canon.mean(axis=0)
     ca = np.arctan2(canon[:, 1] - cc[1], canon[:, 0] - cc[0])
     co = np.argsort(ca)
@@ -446,37 +511,44 @@ def decode(img):
     pts = find_anchors(inv)
     rad = max(2, int(0.22 * SIZE))
 
-    for dst, rot, mirror in candidate_transforms(pts):
-        A = cv2.getAffineTransform(pts[np.argsort(np.arctan2(
-            pts[:, 1] - pts.mean(axis=0)[1], pts[:, 0] - pts.mean(axis=0)[0]))], dst)
-        warp = cv2.warpAffine(inv, A, (CANVAS, CANVAS), flags=cv2.INTER_LINEAR)
+    for ver in estimate_versions(pts):
+        lay = get_layout(ver)
+        for dst, rot, mirror in candidate_transforms(pts, lay):
+            A = cv2.getAffineTransform(pts[np.argsort(np.arctan2(
+                pts[:, 1] - pts.mean(axis=0)[1], pts[:, 0] - pts.mean(axis=0)[0]))], dst)
+            warp = cv2.warpAffine(inv, A, (lay.CANVAS, lay.CANVAS),
+                                  flags=cv2.INTER_LINEAR)
 
-        def bit_at(i):
-            x, y = PT[i]
-            xi, yi = int(round(x)), int(round(y))
-            return 1 if warp[yi - rad:yi + rad + 1, xi - rad:xi + rad + 1].mean() > 100 else 0
+            def bit_at(i):
+                x, y = lay.PT[i]
+                xi, yi = int(round(x)), int(round(y))
+                return 1 if warp[yi - rad:yi + rad + 1,
+                                 xi - rad:xi + rad + 1].mean() > 100 else 0
 
-        fa = [bit_at(i) for i in FMT_A]
-        fbb = [bit_at(i) for i in FMT_B]
-        vote = [fa[t] if fa[t] == fbb[t] else (fa[t] if t % 2 == 0 else fbb[t])
-                for t in range(16)]
-        try:
-            ecl, mid = fmt_read(vote)
-        except ValueError:
-            continue
-        bits = [bit_at(i) ^ mask_bit(mid, *CELLS[i]) for i in DATA_IDX]
-        code = [int("".join(map(str, bits[t:t + 8])), 2) for t in range(0, len(bits), 8)]
-        try:
-            data, nerr = rs_decode(code, NSYM)
-        except ValueError:
-            continue
-        ln = (data[0] << 8) | data[1]
-        try:
-            text = bytes(data[2:2 + ln]).decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        return text, {"mask": mid, "ecl": ecl, "rs_fixed": nerr,
-                      "rot": rot, "mirror": mirror}
+            fa = [bit_at(i) for i in lay.FMT_A]
+            fbb = [bit_at(i) for i in lay.FMT_B]
+            vote = [fa[t] if fa[t] == fbb[t] else (fa[t] if t % 2 == 0 else fbb[t])
+                    for t in range(16)]
+            try:
+                fver, ecl, mid = fmt_read(vote)
+            except ValueError:
+                continue
+            if fver != ver:
+                continue
+            bits = [bit_at(i) ^ mask_bit(mid, *lay.CELLS[i]) for i in lay.DATA_IDX]
+            code = [int("".join(map(str, bits[t:t + 8])), 2)
+                    for t in range(0, len(bits), 8)]
+            try:
+                data, nerr = rs_decode(code, lay.NSYM)
+            except ValueError:
+                continue
+            ln = (data[0] << 8) | data[1]
+            try:
+                text = bytes(data[2:2 + ln]).decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            return text, {"mask": mid, "ecl": ecl, "ver": ver, "rs_fixed": nerr,
+                          "rot": rot, "mirror": mirror}
     raise ValueError("解码失败")
 
 
@@ -534,29 +606,31 @@ def degrade(img, kind):
 
 
 def selftest():
-    """完整自测：渲染、三主题回环、RS 注入纠错、14 种退化。"""
+    """完整自测：渲染、三主题回环、RS 注入纠错、14 种退化、多版本回环。"""
     text = "元宝 · 六织码 2026"
-    bits, mid, p = encode(text)
-    img = render(bits, mid)
+    bits, mid, p, ver = encode(text)
+    lay = get_layout(ver)
+    img = render(bits, mid, lay=lay)
     cv2.imwrite("hexaloom_sample.png", img)
-    color_img = render(bits, mid, colorize=True)
+    color_img = render(bits, mid, colorize=True, lay=lay)
     cv2.imwrite("hexaloom_color.png", color_img)
     for t in ("ink", "neon"):
-        cv2.imwrite(f"hexaloom_{t}.png", render(bits, mid, colorize=True, theme=t))
-    print(f"大六边形半径 {RING}，小六边形 {len(CELLS)} 个  "
-          f"外圈 {len(EDGE)}  定位簇 3×7={len(ANCHOR_SET)}  格式 {len(FMT_IDX)}")
-    print(f"数据 {len(DATA_IDX)} bit = {NBYTES} 字节，RS 校验 {NSYM}，有效载荷 {K} 字节")
+        cv2.imwrite(f"hexaloom_{t}.png", render(bits, mid, colorize=True, theme=t, lay=lay))
+    print(f"[v{ver}] 大六边形半径 {lay.RING}，小六边形 {len(lay.CELLS)} 个  "
+          f"外圈 {len(lay.EDGE)}  定位簇 3×7={len(lay.ANCHOR_SET)}  格式 {len(lay.FMT_IDX)}")
+    print(f"[v{ver}] 数据 {len(lay.DATA_IDX)} bit = {lay.NBYTES} 字节，"
+          f"RS 校验 {lay.NSYM}，有效载荷 {lay.K} 字节")
     print(f"选中掩模 #{mid}  惩罚分 {p}")
     print("-" * 66)
-    probe = list(range(1, K + 1))
-    broken = rs_encode(probe, NSYM)
-    for at, val in ((2, 200), (11, 99), (K + 3, 77), (K + 8, 250)):
+    probe = list(range(1, lay.K + 1))
+    broken = rs_encode(probe, lay.NSYM)
+    for at, val in ((2, 200), (11, 99), (lay.K + 3, 77), (lay.K + 8, 250)):
         broken[at] ^= val
-    fixed, n = rs_decode(broken, NSYM)
+    fixed, n = rs_decode(broken, lay.NSYM)
     print(f"RS 注入 4 字节错误 -> 纠正 {n} 处，复原: {fixed == probe}")
     print("-" * 66)
     for t in ("jade", "ink", "neon"):
-        out, _ = decode(render(bits, mid, colorize=True, theme=t))
+        out, _ = decode(render(bits, mid, colorize=True, theme=t, lay=lay))
         print(f"{'主题 ' + t:<12} OK   -> {out}")
     print("-" * 66)
     for kind in ("clean", "blur", "blur7", "light", "rotate10", "rot25",
@@ -569,6 +643,20 @@ def selftest():
                   f"旋转#{info['rot']} 镜像 {info['mirror']}  -> {out}")
         except Exception as e:
             print(f"{kind:<12} FAIL  {type(e).__name__}: {e}")
+    print("-" * 66)
+    print("多版本回环（自动选版 → 渲染 → 解码）：")
+    for v in sorted(VERSIONS):
+        lv = get_layout(v)
+        sample = f"V{v}·登录码#A9f3" if v == 0 else f"HexaLoom v{v} " + "x" * min(lv.K - 12, 40)
+        try:
+            b, m, _, vv = encode(sample, ver=v)
+            out, info = decode(render(b, m, lay=lv))
+            ok = "OK " if out == sample else "MISMATCH"
+            print(f"  v{v}  R={lv.RING:>2}  载荷 {lv.K:>4} B  {ok}  "
+                  f"识别版本 v{info['ver']}  -> {out[:24]}")
+        except Exception as e:
+            print(f"  v{v}  R={lv.RING:>2}  载荷 {lv.K:>4} B  FAIL  "
+                  f"{type(e).__name__}: {e}")
 
 
 def main(argv=None):
@@ -576,9 +664,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="hexaloom",
         description="HexaLoom（六织码）—— 全六边形拼接的二维条码编解码")
-    ap.add_argument("text", nargs="?", help="要编码的文本（UTF-8 不超过有效载荷）")
+    ap.add_argument("text", nargs="?", help="要编码的文本")
     ap.add_argument("-o", "--output", default="hexaloom.png",
                     help="输出图片路径（默认 hexaloom.png）")
+    ap.add_argument("-v", "--version", type=int, choices=sorted(VERSIONS),
+                    default=None,
+                    help="版式版本 0-7（默认自动选最小可容纳版本）")
     ap.add_argument("--theme", choices=sorted(THEMES), default="jade",
                     help="配色主题（默认 jade）")
     ap.add_argument("--color", action="store_true",
@@ -595,7 +686,7 @@ def main(argv=None):
             raise SystemExit(f"无法读取图片 {args.decode}")
         text, info = decode(img)
         print(text)
-        print(f"掩模 #{info['mask']}  纠错 {info['rs_fixed']} 字节  "
+        print(f"版本 v{info['ver']}  掩模 #{info['mask']}  纠错 {info['rs_fixed']} 字节  "
               f"旋转#{info['rot']}  镜像 {info['mirror']}")
         return 0
 
@@ -603,11 +694,13 @@ def main(argv=None):
         selftest()
         return 0
 
-    bits, mid, p = encode(args.text)
-    img = render(bits, mid, colorize=args.color, theme=args.theme)
+    bits, mid, p, ver = encode(args.text, ver=args.version)
+    lay = get_layout(ver)
+    img = render(bits, mid, colorize=args.color, theme=args.theme, lay=lay)
     if not cv2.imwrite(args.output, img):
         raise SystemExit(f"无法写入 {args.output}")
-    print(f"已生成 {args.output}  掩模 #{mid}  惩罚分 {p}")
+    print(f"已生成 {args.output}  版本 v{ver}（载荷 {lay.K} B）  "
+          f"掩模 #{mid}  惩罚分 {p}")
     return 0
 
 
