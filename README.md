@@ -45,6 +45,9 @@ python hexaloom.py "你的文本" -o code.png --theme jade --color
 # 指定版本（登录码 v0 / 大容量 v4）
 python hexaloom.py "你的文本" -o code.png -v 4
 
+# 空白格带六边形格线的样式（默认紧凑无框）
+python hexaloom.py "你的文本" -o code.png --frame
+
 # 解码（自动识别版本 / 旋转 / 镜像）
 python hexaloom.py --decode code.png
 

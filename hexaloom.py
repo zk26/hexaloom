@@ -163,7 +163,7 @@ def rs_decode(msg, nsym):
 SIZE = 16.0                  # 小六边形中心到顶点的距离
 SQ3 = np.sqrt(3.0)
 LINE = 2                     # 定位标中心环的描边宽度
-GAP = 1.4                    # 实心格之间的白缝：小缝保持每格独立，又不显松散
+GAP = 1.4                    # 实心格之间的白缝：紧凑但每格仍独立
 
 ANG = np.deg2rad(60 * np.arange(6) + 30)     # 尖顶六边形顶点角
 UNIT = np.array([np.cos(ANG), np.sin(ANG)]).T  # 6 顶点单位向量
@@ -375,16 +375,24 @@ def accent(q, r, theme="jade", lay=None):
     return (int(b), int(g), int(rr))
 
 
-def draw_hex(img, cx, cy, value, color, scale=SIZE, frame=None):
+def draw_hex(img, cx, cy, value, color, scale=SIZE, frame=False):
     """
-    紧凑蜂窝：1 = 实心小六边形，0 = 留白。
-    没有格线、没有外边框，实心格之间只留一条细白缝。
+    两种蜂窝风格：
+    · frame=False（默认）：紧凑无框 —— 1 = 实心小六边形，0 = 留白；
+    · frame=True：只给空白格画六边形格线，实心格不带边框、保持紧凑。
     """
+    white = (255, 255, 255) if img.ndim == 3 else 255
     if value:
         cv2.fillPoly(img, [hex_poly(cx, cy, scale - GAP)], color)
+    elif frame:
+        outer, inner = hex_ring_poly(cx, cy, scale)
+        cv2.fillPoly(img, [outer], color)
+        cv2.fillPoly(img, [inner], white)
 
 
-def render(bits, mid, colorize=False, theme="jade", lay=None):
+def render(bits, mid, colorize=False, theme="jade", lay=None, frame=False):
+    """frame=False 紧凑无框（默认）；frame=True 只给空白格画格线。
+    定位标始终按固定紧凑样式绘制，两种风格的解码完全一致。"""
     lay = lay if lay is not None else get_layout(0)
     img = np.full((lay.CANVAS, lay.CANVAS, 3) if colorize else (lay.CANVAS, lay.CANVAS),
                   255, np.uint8)
@@ -401,21 +409,22 @@ def render(bits, mid, colorize=False, theme="jade", lay=None):
     # (a) 外圈：一圈实心小六边形，拼成大六边形轮廓
     for i in sorted(lay.EDGE):
         x, y = lay.PT[i]
-        draw_hex(img, x, y, 1, edge_col)
+        draw_hex(img, x, y, 1, edge_col, frame=frame)
 
-    # (b) 内部数据 / 格式：实心=1，留白=0，无格线无外框
+    # (b) 内部数据 / 格式：实心=1，留白=0（frame=True 时留白格画格线框）
     for i, (x, y) in enumerate(lay.PT):
         if i in bmap:
             q, r = lay.CELLS[i]
             draw_hex(img, x, y, bmap[i],
-                     accent(q, r, theme, lay) if colorize else 0)
+                     accent(q, r, theme, lay) if colorize else 0,
+                     frame=frame)
 
-    # (c) 定位标：六边形簇，外圈 6 格实心 + 中心空心 = 「六边形里套六边形」
+    # (c) 定位标：固定紧凑样式（外圈 6 格实心 + 中心空心），与边框开关无关
     for q, r in lay.ANCHOR_AX:
         ax, ay = lay.PT[lay.POS[(q, r)]]
         for dq, dr in DIRS:
             x, y = lay.PT[lay.POS[(q + dq, r + dr)]]
-            draw_hex(img, x, y, 1, anchor_col)
+            draw_hex(img, x, y, 1, anchor_col, frame=False)
         outer, inner = hex_ring_poly(ax, ay, SIZE * 0.72)
         cv2.fillPoly(img, [outer], anchor_col)
         cv2.fillPoly(img, [inner], white)
@@ -903,6 +912,9 @@ def selftest():
     for t in ("jade", "ink", "neon"):
         out, _ = decode(render(bits, mid, colorize=True, theme=t, lay=lay))
         print(f"{'主题 ' + t:<12} OK   -> {out}")
+    out, _ = decode(render(bits, mid, colorize=True, theme="jade",
+                           lay=lay, frame=True))
+    print(f"{'有框风格':<12} {'OK ' if out == text else 'MISMATCH'}  -> {out}")
     print("-" * 66)
     for kind in ("clean", "blur", "blur7", "light", "rotate10", "rot25",
                  "rot70", "rot150", "noise", "scale08", "scale12",
@@ -945,6 +957,8 @@ def main(argv=None):
                     help="配色主题（默认 jade）")
     ap.add_argument("--color", action="store_true",
                     help="彩色渲染（默认黑白）")
+    ap.add_argument("--frame", action="store_true",
+                    help="给空白格画六边形格线（默认紧凑无框风格）")
     ap.add_argument("--decode", metavar="IMAGE",
                     help="解码一张六织码图片并打印文本")
     ap.add_argument("--selftest", action="store_true",
@@ -967,7 +981,8 @@ def main(argv=None):
 
     bits, mid, p, ver = encode(args.text, ver=args.version)
     lay = get_layout(ver)
-    img = render(bits, mid, colorize=args.color, theme=args.theme, lay=lay)
+    img = render(bits, mid, colorize=args.color, theme=args.theme,
+                 lay=lay, frame=args.frame)
     if not cv2.imwrite(args.output, img):
         raise SystemExit(f"无法写入 {args.output}")
     print(f"已生成 {args.output}  版本 v{ver}（载荷 {lay.K} B）  "
