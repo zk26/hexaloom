@@ -4,7 +4,7 @@ HexaLoom（六织码）—— 全六边形拼接的二维条码
 
 版式：
     · 外圈：一圈实心小六边形，拼成一个大六边形轮廓
-    · 内部：尖顶小六边形按轴向坐标 (q,r) 蜂窝铺满，实心=1 / 描边空心=0
+    · 内部：尖顶小六边形按轴向坐标 (q,r) 蜂窝铺满，实心=1 / 留白=0
     · 定位标：三个「六边形里套六边形」的 7 格簇，构成等边三角形
     · 格式区：内环上固定 32 格，双份备份 + CRC-6，携带【版本号 + 纠错等级 + 掩模】
     · 数据标、时序、边框，全部是小六边形，没有任何圆形/方形/回字
@@ -162,8 +162,8 @@ def rs_decode(msg, nsym):
 # ============================================================
 SIZE = 16.0                  # 小六边形中心到顶点的距离
 SQ3 = np.sqrt(3.0)
-LINE = 2                     # 六边形描边宽度
-GAP = 2.6                    # 实心格与格线之间的白缝，保证每格都是独立六边形
+LINE = 2                     # 定位标中心环的描边宽度
+GAP = 1.4                    # 实心格之间的白缝：小缝保持每格独立，又不显松散
 
 ANG = np.deg2rad(60 * np.arange(6) + 30)     # 尖顶六边形顶点角
 UNIT = np.array([np.cos(ANG), np.sin(ANG)]).T  # 6 顶点单位向量
@@ -377,14 +377,9 @@ def accent(q, r, theme="jade", lay=None):
 
 def draw_hex(img, cx, cy, value, color, scale=SIZE, frame=None):
     """
-    分离式蜂窝：先画共享的六边形格线，再给实心格填一个内缩六边形。
-    于是每一格都是可独立辨认的六边形，0 = 线框，1 = 带白缝的实心内六边形。
+    紧凑蜂窝：1 = 实心小六边形，0 = 留白。
+    没有格线、没有外边框，实心格之间只留一条细白缝。
     """
-    frame = color if frame is None else frame
-    white = (255, 255, 255) if img.ndim == 3 else 255
-    outer, inner = hex_ring_poly(cx, cy, scale)
-    cv2.fillPoly(img, [outer], frame)
-    cv2.fillPoly(img, [inner], white)
     if value:
         cv2.fillPoly(img, [hex_poly(cx, cy, scale - GAP)], color)
 
@@ -408,7 +403,7 @@ def render(bits, mid, colorize=False, theme="jade", lay=None):
         x, y = lay.PT[i]
         draw_hex(img, x, y, 1, edge_col)
 
-    # (b) 内部数据 / 格式：实心=1，描边空心=0，格格都是六边形
+    # (b) 内部数据 / 格式：实心=1，留白=0，无格线无外框
     for i, (x, y) in enumerate(lay.PT):
         if i in bmap:
             q, r = lay.CELLS[i]
